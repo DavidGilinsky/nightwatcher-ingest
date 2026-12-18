@@ -31,6 +31,11 @@ routes:
   light:
     path:     "lights/{object}/{rig}/{night}/{filter}"
     filename: "{object}_{utc}Z_{seq}_{rig}_{filter}_{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C"
+  # Lights of a minor planet (resolve.object.minor_planets): {object} is the
+  # Minor Planet Center's identifier, "433" or "2024_AB1".
+  minor_planet:
+    path:     "lights/MPC/{object}/{rig}/{night}/{filter}"
+    filename: "{object}_{utc}Z_{seq}_{rig}_{filter}_{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C"
   dark:
     path:     "calibration/dark/{camera}/{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C/{night}"
     filename: "Dark_{utc}Z_{seq}_{camera}_{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C"
@@ -56,6 +61,10 @@ resolve:
     mode: noon-to-noon        # noon-to-noon | utc-date
     utc_offset_hours: -7      # observatory local offset (Phoenix = -7, no DST)
   object:
+    # A target named in the Minor Planet Center's formal form, "(433) Eros",
+    # "(9202)" or "2024 AB1", is filed by routes.minor_planet under the MPC's
+    # identifier, apart from the deep sky targets.
+    minor_planets: true
     messier_alias: true       # NGC 224 -> M31, etc. (map below / built-in defaults)
     # Catalog designations are compacted to a single canonical directory form, so
     # a capture app that writes "NGC 6992" lands in the same folder as one that

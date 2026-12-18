@@ -107,9 +107,16 @@ The config controls everything (see the comments in
    header has no `FILTER` also gets `FILTER=CLEAR` written into it, so WBPP
    groups it correctly. Every filed science frame also gets a `SRCFILE` card
    with the capture app's original filename.
-5. **A manual filter drawer** (`resolve.filter.from_filename`, below).
-6. **Hooks** (below).
-7. **SQM stamping and the web UI tab** (below).
+5. **Minor planets** (`resolve.object.minor_planets`, on by default). A light
+   whose `OBJECT` is in the Minor Planet Center's formal form, `(433) Eros`,
+   `(9202)` or `2024 AB1`, is filed by `routes.minor_planet` under
+   `lights/MPC/<identifier>/<rig>/<night>/<filter>`, where the identifier is
+   the MPC's own: the bare number (`433`), or the provisional designation
+   with `_` for its space (`2024_AB1`). It is a light in every other respect
+   (header cards, SQM, hooks with `type: light`). Comets are not recognized.
+6. **A manual filter drawer** (`resolve.filter.from_filename`, below).
+7. **Hooks** (below).
+8. **SQM stamping and the web UI tab** (below).
 
 Templates use `{variable}` placeholders. Available variables:
 `{object} {type} {rig} {camera} {night} {filter} {utc} {seq} {exp} {gain}

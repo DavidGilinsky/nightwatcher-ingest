@@ -7,8 +7,8 @@
 #             an archive tree. Optional SQM stamping, external hooks, and
 #             NightWatcher2 web UI registration.
 #  Created  : 2026-07-21
-#  Modified : 2026-12-10
-#  Version  : 0.3.1
+#  Modified : 2026-12-18
+#  Version  : 0.4.0
 #  License  : GPL-3.0-or-later
 # ============================================================================
 """nwingest: watch, classify, rename, and file FITS frames by configuration.
@@ -44,7 +44,7 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 try:
     import yaml
@@ -79,6 +79,14 @@ DEFAULTS = {
             "path": "lights/{object}/{rig}/{night}/{filter}",
             "filename": "{object}_{utc}Z_{seq}_{rig}_{filter}_{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C",
         },
+        # Lights whose OBJECT is a minor planet in the Minor Planet Center's
+        # formal form (see resolve.object.minor_planets). {object} is then the
+        # MPC's own identifier: the bare number, or the provisional designation
+        # with "_" for its space. Still a light in every other respect.
+        "minor_planet": {
+            "path": "lights/MPC/{object}/{rig}/{night}/{filter}",
+            "filename": "{object}_{utc}Z_{seq}_{rig}_{filter}_{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C",
+        },
         "dark": {
             "path": "calibration/dark/{camera}/{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C/{night}",
             "filename": "Dark_{utc}Z_{seq}_{camera}_{exp}s_g{gain}_o{offset}_bin{bin}_{temp}C",
@@ -103,7 +111,8 @@ DEFAULTS = {
     },
     "resolve": {
         "night": {"mode": "noon-to-noon", "utc_offset_hours": -7},
-        "object": {"messier_alias": True,
+        "object": {"minor_planets": True,
+                   "messier_alias": True,
                    "compact_catalogs": ["NGC", "IC", "M", "UGC", "PGC", "AGC", "ARP", "MRK", "HCG"]},
         "filter": {
             "default": "CLEAR",
@@ -520,11 +529,39 @@ def _compact_catalog(obj, cats):
     return obj
 
 
+_NUMBERED_MP = re.compile(r"^\(\s*(\d{1,7})\s*\)(?:\s+\S.*)?$")
+_PROVISIONAL_MP = re.compile(r"^(\d{4})\s+([A-Z]{2}\d{0,4})$")
+
+
+def minor_planet_id(obj):
+    """The Minor Planet Center's identifier for a target named in the MPC's
+    formal form, or None when the name is not one.
+
+    A numbered minor planet is written with its number in parentheses,
+    with or without a name: '(433) Eros', '(9202)' -> '433', '9202' (the
+    ADES permID, which drops the parentheses). A provisional designation is
+    a year, a space, 2 capital letters and an optional number: '2024 AB1'
+    -> '2024_AB1' (the ADES provID, with '_' for the space so it can be a
+    folder). Comets and survey designations are not recognized."""
+    obj = (obj or "").strip()
+    m = _NUMBERED_MP.match(obj)
+    if m and int(m.group(1)) > 0:
+        return str(int(m.group(1)))
+    m = _PROVISIONAL_MP.match(obj)
+    if m:
+        return f"{m.group(1)}_{m.group(2)}"
+    return None
+
+
 def norm_object(h, cfg):
     obj = str(hget(h, "OBJECT", default="") or "").strip()
     if not obj:
         return ""
     ocfg = cfg["resolve"]["object"]
+    if ocfg.get("minor_planets"):
+        mp = minor_planet_id(obj)
+        if mp:
+            return mp
     obj = _compact_catalog(obj, {c.upper() for c in ocfg.get("compact_catalogs", [])})
     if ocfg.get("messier_alias"):
         key = obj.upper().replace(" ", "")
@@ -636,6 +673,9 @@ def resolve(path, h, cfg):
     return {
         "type": frame_type(h),
         "object": norm_object(h, cfg),
+        # A minor planet in the MPC's formal form: filed by routes.minor_planet.
+        "_minor_planet": bool(cfg["resolve"]["object"].get("minor_planets")
+                              and minor_planet_id(str(hget(h, "OBJECT", default="") or ""))),
         "camera": camera,
         "rig": rig_of(camera, focal, cfg),
         "filter": filt,
@@ -708,9 +748,18 @@ def _render_segments(template, v):
     return parts
 
 
+def _route_for(kind, v, cfg):
+    """The routes entry that names a frame's folder and file. A light whose
+    target is a minor planet takes routes.minor_planet when there is one; it
+    stays a light for the header cards, the SQM stamp, the hooks and the log."""
+    if kind == "light" and v.get("_minor_planet") and "minor_planet" in cfg["routes"]:
+        return "minor_planet"
+    return kind
+
+
 def _folder_for(kind, extra, v, cfg):
     if kind in cfg["routes"]:
-        tmpl = cfg["routes"][kind]["path"]
+        tmpl = cfg["routes"][_route_for(kind, v, cfg)]["path"]
         vv = v
     else:
         tmpl = cfg["buckets"].get(kind, kind)
@@ -720,7 +769,8 @@ def _folder_for(kind, extra, v, cfg):
 
 def _filename_for(kind, v, src, cfg):
     if kind in cfg["routes"]:
-        name = _clean(cfg["routes"][kind]["filename"].format_map(defaultdict(str, v)))
+        name = _clean(cfg["routes"][_route_for(kind, v, cfg)]["filename"]
+                      .format_map(defaultdict(str, v)))
     else:
         name = os.path.splitext(os.path.basename(src))[0]   # keep original for buckets
     ext = cfg["destination"]["normalize_ext"] or v["ext"]

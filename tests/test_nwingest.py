@@ -256,6 +256,83 @@ class IngestTests(unittest.TestCase):
         self.assertIn("no SQM1 reading within 15 min", out)
 
 
+class MinorPlanetTests(unittest.TestCase):
+    """Targets named in the Minor Planet Center's formal form are filed under
+    lights/MPC/<identifier>/..., apart from the deep sky targets."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nwtest-")
+        self.cfg = make_cfg(self.tmp)
+        self.inc = self.cfg["watch"]["incoming"]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_names_recognized(self):
+        ok = {"(433) Eros": "433", "(9202)": "9202", "( 1036 ) Ganymed": "1036",
+              "(00433)": "433", "2024 AB1": "2024_AB1", "1999  XS35": "1999_XS35",
+              "2003 UB": "2003_UB", " (871399) ": "871399"}
+        for name, want in ok.items():
+            self.assertEqual(nwingest.minor_planet_id(name), want, name)
+        for name in ("NGC 7720", "M 31", "433", "433 Eros", "(0)", "(abc)", "()",
+                     "2024 ab1", "2024 A1", "2024AB1", "IC 342", "(433)Eros",
+                     "C/2023 A3", "", None, "Sh2 157", "1234 ABCD"):
+            self.assertIsNone(nwingest.minor_planet_id(name), name)
+
+    def _file_one(self, obj):
+        write_frame(os.path.join(self.inc, "Light_0001.fit"),
+                    extra_cards={"OBJECT": obj})
+        db = FakeDb(reading=READING)
+        n, st, out = run_once(self.cfg, db)
+        found = glob.glob(os.path.join(self.tmp, "lights", "**", "*.fits"),
+                          recursive=True)
+        self.assertEqual(len(found), 1, out)
+        return os.path.relpath(found[0], self.tmp), db, st
+
+    def test_numbered_is_filed_under_mpc(self):
+        rel, db, st = self._file_one("(9202)")
+        parts = rel.split(os.sep)
+        self.assertEqual(parts[:3], ["lights", "MPC", "9202"])
+        self.assertEqual(len(parts), 7)          # MPC/object/rig/night/filter/file
+        self.assertTrue(parts[-1].startswith("9202_2026-10-04T"), parts[-1])
+        self.assertEqual(st["filed"], 1)
+        self.assertEqual(db.ingest[0]["kind"], "light")
+        self.assertEqual(db.ingest[0]["object"], "9202")
+        with fits.open(os.path.join(self.tmp, rel)) as hd:   # a light still:
+            self.assertEqual(hd[0].header["FILTER"], "CLEAR")
+            self.assertIn("SQM", hd[0].header)
+            self.assertEqual(hd[0].header["OBJECT"], "(9202)")
+
+    def test_named_and_provisional(self):
+        rel, _, _ = self._file_one("(433) Eros")
+        self.assertEqual(rel.split(os.sep)[:3], ["lights", "MPC", "433"])
+        shutil.rmtree(os.path.join(self.tmp, "lights"))
+        rel, _, _ = self._file_one("2024 AB1")
+        self.assertEqual(rel.split(os.sep)[:3], ["lights", "MPC", "2024_AB1"])
+
+    def test_deep_sky_is_unchanged(self):
+        rel, _, _ = self._file_one("NGC 7720")
+        self.assertEqual(rel.split(os.sep)[:2], ["lights", "NGC7720"])
+
+    def test_switched_off_or_no_route(self):
+        self.cfg["resolve"]["object"]["minor_planets"] = False
+        rel, _, _ = self._file_one("(9202)")
+        self.assertEqual(rel.split(os.sep)[:2], ["lights", "9202"])
+        shutil.rmtree(os.path.join(self.tmp, "lights"))
+        self.cfg["resolve"]["object"]["minor_planets"] = True
+        del self.cfg["routes"]["minor_planet"]
+        rel, _, _ = self._file_one("(9202)")
+        self.assertEqual(rel.split(os.sep)[:2], ["lights", "9202"])
+
+    def test_plan_shows_the_mpc_folder(self):
+        write_frame(os.path.join(self.inc, "Light_0001.fit"),
+                    extra_cards={"OBJECT": "(9202)"})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            nwingest.do_plan(self.cfg, self.inc)
+        self.assertIn(os.path.join("lights", "MPC", "9202"), out.getvalue())
+
+
 class HeaderWriterTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nwtest-")
