@@ -4,10 +4,11 @@
 #  File     : tests/test_nwingest.py
 #  Purpose  : Tests for nwingest: structural validation of incoming frames
 #             (torn and short copies), independent FILTER/SQM header steps,
-#             the own header writer, run summaries, and the backfill mode.
+#             the own header writer, run summaries, the backfill mode, and
+#             extension registration when the database is late.
 #  Created  : 2026-10-04
-#  Modified : 2026-10-07
-#  Version  : 0.3.0
+#  Modified : 2026-12-10
+#  Version  : 0.3.1
 #  License  : GPL-3.0-or-later
 # ============================================================================
 """Run with:  python3 -m pytest -q tests/   or   python3 -m unittest -v tests.test_nwingest
@@ -471,6 +472,96 @@ class FilterFromFilenameTests(unittest.TestCase):
         self.assertEqual(h["FILTER"], "ALP-T-5nm")
         self.assertIn("filename token", h.comments["FILTER"])
         self.assertIn("added FILTER", db.ingest[0]["detail"])
+
+
+class LateDb:
+    """A registry that refuses writes for its first `down_for` attempts, the
+    way a database does when the watcher starts ahead of it at boot."""
+
+    def __init__(self, down_for):
+        self.down_for = down_for
+        self.schema_calls = 0
+        self.register_calls = 0
+        self.rows = {}
+        self.stopped = []
+
+    def _up(self, calls):
+        return calls > self.down_for
+
+    def ensure_schema(self):
+        self.schema_calls += 1
+        return self._up(self.schema_calls)
+
+    def register(self, ext):
+        self.register_calls += 1
+        if not self._up(self.register_calls):
+            return False
+        self.rows[ext["name"]] = dict(ext)
+        return True
+
+    def deregister(self, name):
+        self.stopped.append(name)
+
+    def close(self):
+        pass
+
+
+class WatchRegistrationTests(unittest.TestCase):
+    """The watcher must end up registered whether or not the database was
+    reachable when it started."""
+
+    def watch(self, db, cycles):
+        """Run do_watch for `cycles` poll cycles; return what it logged."""
+        cfg = deepcopy(nwingest.DEFAULTS)
+        cfg["extension"] = {"register": True, "name": "ingest", "label": "Ingest"}
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= cycles:
+                raise KeyboardInterrupt
+
+        out, err = io.StringIO(), io.StringIO()
+        m = unittest.mock
+        with m.patch.object(nwingest, "make_db", return_value=db), \
+                m.patch.object(nwingest, "_need_astropy", return_value=fits), \
+                m.patch.object(nwingest, "process_dir", return_value=0), \
+                m.patch.object(nwingest.time, "sleep", fake_sleep), \
+                redirect_stdout(out), m.patch.object(sys, "stderr", err):
+            nwingest.do_watch(cfg)
+        return out.getvalue() + err.getvalue()
+
+    def test_database_up_at_start_registers_once(self):
+        db = LateDb(down_for=0)
+        text = self.watch(db, cycles=3)
+        self.assertIn("ingest", db.rows)
+        self.assertEqual(text.count("registered extension 'ingest'"), 1)
+        self.assertNotIn("not registered", text)
+        self.assertEqual(db.schema_calls, 1)
+
+    def test_database_late_at_boot_registers_when_it_arrives(self):
+        db = LateDb(down_for=2)             # startup and the first cycle fail
+        text = self.watch(db, cycles=3)
+        self.assertIn("not registered (database unavailable)", text)
+        self.assertIn("ingest", db.rows)
+        self.assertEqual(db.rows["ingest"]["version"], nwingest.__version__)
+        self.assertEqual(text.count("registered extension 'ingest'"), 1)
+        self.assertEqual(db.schema_calls, 3)     # retried until it succeeded
+
+    def test_every_cycle_rewrites_the_row(self):
+        db = LateDb(down_for=0)
+        self.watch(db, cycles=4)
+        self.assertEqual(db.register_calls, 5)   # startup plus 4 cycles
+        self.assertEqual(db.stopped, ["ingest"])
+
+    def test_registry_row_is_an_upsert_not_an_update(self):
+        sent = []
+        db = nwingest.Nwdb({})
+        db._exec = lambda sql, params=(): sent.append(sql) or True
+        self.assertTrue(db.register({"name": "ingest"}))
+        self.assertIn("INSERT INTO extensions", sent[0])
+        self.assertIn("ON DUPLICATE KEY UPDATE", sent[0])
+        self.assertFalse(hasattr(db, "heartbeat"))
 
 
 import unittest.mock  # noqa: E402  (used by BackfillTests)

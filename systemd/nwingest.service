@@ -8,7 +8,11 @@
 
 [Unit]
 Description=NightWatcher FITS ingest watcher
-After=network-online.target remote-fs.target
+# mariadb.service is ordering only, and is ignored on a host with no local
+# MariaDB. With the SQM stamp or the web-UI extension enabled, it keeps the
+# watcher from starting ahead of a database on the same machine at boot. The
+# watcher also retries on its own, so a remote or late database is covered too.
+After=network-online.target remote-fs.target mariadb.service
 Wants=network-online.target
 
 [Service]

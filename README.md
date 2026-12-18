@@ -283,6 +283,11 @@ while it runs, so an **Ingest** tab appears in the web UI showing the transfer
 history from `ingest_log` (each filed frame: time, target, rig, filter, SQM,
 destination, status). Stop the watcher and the tab goes away.
 
+The watcher does not need the database to be up when it starts. Each poll cycle
+rewrites its registry row, so if NightWatcher's database was unreachable at
+startup (a boot-time race, or a remote database that came back later), the tab
+appears within one `poll_seconds` of the database returning.
+
 With `events.enabled` (default on), each transfer is also written to NightWatcher's
 shared `events` table, so it shows up in the **Events** tab next to the daemon's
 own events — a one-line audit per frame. NightWatcher2 itself stays a clean

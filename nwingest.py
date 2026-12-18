@@ -7,8 +7,8 @@
 #             an archive tree. Optional SQM stamping, external hooks, and
 #             NightWatcher2 web UI registration.
 #  Created  : 2026-07-21
-#  Modified : 2026-10-07
-#  Version  : 0.3.0
+#  Modified : 2026-12-10
+#  Version  : 0.3.1
 #  License  : GPL-3.0-or-later
 # ============================================================================
 """nwingest: watch, classify, rename, and file FITS frames by configuration.
@@ -44,7 +44,7 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 try:
     import yaml
@@ -876,8 +876,9 @@ class Nwdb:
         return False
 
     def ensure_schema(self):
-        self._exec(INGEST_LOG_DDL)
-        self._exec(EXTENSIONS_DDL)
+        """Create both tables if absent. True only when both statements ran."""
+        ok = self._exec(INGEST_LOG_DDL)
+        return self._exec(EXTENSIONS_DDL) and ok
 
     def log_ingest(self, r):
         self._exec(
@@ -896,7 +897,13 @@ class Nwdb:
             (device_id or None, source, level, event, detail or None))
 
     def register(self, ext):
-        self._exec(
+        """Upsert this watcher's registry row and refresh its heartbeat.
+
+        Returns True when the row was written. The watch loop calls this every
+        cycle in place of a bare heartbeat UPDATE: an UPDATE matches nothing
+        when the row is missing, so a watcher that started before the database
+        was reachable would never appear in the web UI."""
+        return self._exec(
             "INSERT INTO extensions "
             "(name, label, version, data_table, host, pid, last_heartbeat, status) "
             "VALUES (%s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(), 'active') "
@@ -905,9 +912,6 @@ class Nwdb:
             "last_heartbeat=UTC_TIMESTAMP(), status='active'",
             (ext.get("name"), ext.get("label"), ext.get("version"),
              ext.get("data_table"), ext.get("host"), ext.get("pid")))
-
-    def heartbeat(self, name):
-        self._exec("UPDATE extensions SET last_heartbeat=UTC_TIMESTAMP() WHERE name=%s", (name,))
 
     def deregister(self, name):
         self._exec("UPDATE extensions SET status='stopped' WHERE name=%s", (name,))
@@ -1149,14 +1153,24 @@ def make_db(cfg):
     return None
 
 
-def register_extension(db, cfg):
+def register_extension(db, cfg, announce=True):
+    """Write this watcher's registry row. True when the database accepted it.
+
+    announce is False on the per-cycle heartbeat once the row is known to be
+    in place, so the log records the registration once and not every cycle."""
     ext = cfg.get("extension", {})
     if db is None or not ext.get("register"):
-        return
-    db.register({"name": ext.get("name", "ingest"), "label": ext.get("label", "Ingest"),
-                 "version": __version__, "data_table": "ingest_log",
-                 "host": socket.gethostname(), "pid": os.getpid()})
-    log(f"registered extension '{ext.get('name', 'ingest')}' (Ingest tab active while running)")
+        return False
+    name = ext.get("name", "ingest")
+    ok = db.register({"name": name, "label": ext.get("label", "Ingest"),
+                      "version": __version__, "data_table": "ingest_log",
+                      "host": socket.gethostname(), "pid": os.getpid()})
+    if ok and announce:
+        log(f"registered extension '{name}' (Ingest tab active while running)")
+    elif not ok and announce:
+        warn(f"extension '{name}' not registered (database unavailable); "
+             f"retrying every cycle")
+    return bool(ok)
 
 
 # ---------------------------------------------------------------------------
@@ -1398,9 +1412,11 @@ def do_once(cfg):
 def do_watch(cfg):
     fits = _need_astropy()
     db = make_db(cfg)
-    if db:
-        db.ensure_schema()
-    register_extension(db, cfg)
+    # Neither step may assume the database is up: the watcher can start before
+    # it at boot, and nwdb may live on another host. Both are retried from the
+    # loop below until they succeed.
+    schema_ok = db.ensure_schema() if db else False
+    registered = register_extension(db, cfg)
     ext = cfg.get("extension", {})
     name = ext.get("name", "ingest")
     interval = cfg["watch"]["poll_seconds"]
@@ -1415,8 +1431,16 @@ def do_watch(cfg):
             if n:
                 log(f"cycle: {summary_line(cycle)}")
                 log(f"totals since start: {summary_line(total)}")
+            if db and not schema_ok:
+                schema_ok = db.ensure_schema()
             if db and ext.get("register"):
-                db.heartbeat(name)
+                # The upsert is the heartbeat. Announce only on the cycle the
+                # row is first written, or written again after a failure.
+                was_registered = registered
+                registered = register_extension(db, cfg, announce=False)
+                if registered and not was_registered:
+                    log(f"registered extension '{name}' "
+                        f"(Ingest tab active while running)")
             time.sleep(interval)
     except KeyboardInterrupt:
         log("watch: stopped")
