@@ -4,10 +4,11 @@
 #  File     : tests/test_nwingest.py
 #  Purpose  : Tests for nwingest: structural validation of incoming frames
 #             (torn and short copies), independent FILTER/SQM header steps,
-#             the own header writer, run summaries, and the backfill mode.
+#             the own header writer, run summaries, the backfill mode, and
+#             extension registration when the database is late.
 #  Created  : 2026-10-04
-#  Modified : 2026-10-07
-#  Version  : 0.3.0
+#  Modified : 2026-12-10
+#  Version  : 0.3.1
 #  License  : GPL-3.0-or-later
 # ============================================================================
 """Run with:  python3 -m pytest -q tests/   or   python3 -m unittest -v tests.test_nwingest
@@ -255,6 +256,83 @@ class IngestTests(unittest.TestCase):
         self.assertIn("no SQM1 reading within 15 min", out)
 
 
+class MinorPlanetTests(unittest.TestCase):
+    """Targets named in the Minor Planet Center's formal form are filed under
+    lights/MPC/<identifier>/..., apart from the deep sky targets."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nwtest-")
+        self.cfg = make_cfg(self.tmp)
+        self.inc = self.cfg["watch"]["incoming"]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_names_recognized(self):
+        ok = {"(433) Eros": "433", "(9202)": "9202", "( 1036 ) Ganymed": "1036",
+              "(00433)": "433", "2024 AB1": "2024_AB1", "1999  XS35": "1999_XS35",
+              "2003 UB": "2003_UB", " (871399) ": "871399"}
+        for name, want in ok.items():
+            self.assertEqual(nwingest.minor_planet_id(name), want, name)
+        for name in ("NGC 7720", "M 31", "433", "433 Eros", "(0)", "(abc)", "()",
+                     "2024 ab1", "2024 A1", "2024AB1", "IC 342", "(433)Eros",
+                     "C/2023 A3", "", None, "Sh2 157", "1234 ABCD"):
+            self.assertIsNone(nwingest.minor_planet_id(name), name)
+
+    def _file_one(self, obj):
+        write_frame(os.path.join(self.inc, "Light_0001.fit"),
+                    extra_cards={"OBJECT": obj})
+        db = FakeDb(reading=READING)
+        n, st, out = run_once(self.cfg, db)
+        found = glob.glob(os.path.join(self.tmp, "lights", "**", "*.fits"),
+                          recursive=True)
+        self.assertEqual(len(found), 1, out)
+        return os.path.relpath(found[0], self.tmp), db, st
+
+    def test_numbered_is_filed_under_mpc(self):
+        rel, db, st = self._file_one("(9202)")
+        parts = rel.split(os.sep)
+        self.assertEqual(parts[:3], ["lights", "MPC", "9202"])
+        self.assertEqual(len(parts), 7)          # MPC/object/rig/night/filter/file
+        self.assertTrue(parts[-1].startswith("9202_2026-10-04T"), parts[-1])
+        self.assertEqual(st["filed"], 1)
+        self.assertEqual(db.ingest[0]["kind"], "light")
+        self.assertEqual(db.ingest[0]["object"], "9202")
+        with fits.open(os.path.join(self.tmp, rel)) as hd:   # a light still:
+            self.assertEqual(hd[0].header["FILTER"], "CLEAR")
+            self.assertIn("SQM", hd[0].header)
+            self.assertEqual(hd[0].header["OBJECT"], "(9202)")
+
+    def test_named_and_provisional(self):
+        rel, _, _ = self._file_one("(433) Eros")
+        self.assertEqual(rel.split(os.sep)[:3], ["lights", "MPC", "433"])
+        shutil.rmtree(os.path.join(self.tmp, "lights"))
+        rel, _, _ = self._file_one("2024 AB1")
+        self.assertEqual(rel.split(os.sep)[:3], ["lights", "MPC", "2024_AB1"])
+
+    def test_deep_sky_is_unchanged(self):
+        rel, _, _ = self._file_one("NGC 7720")
+        self.assertEqual(rel.split(os.sep)[:2], ["lights", "NGC7720"])
+
+    def test_switched_off_or_no_route(self):
+        self.cfg["resolve"]["object"]["minor_planets"] = False
+        rel, _, _ = self._file_one("(9202)")
+        self.assertEqual(rel.split(os.sep)[:2], ["lights", "9202"])
+        shutil.rmtree(os.path.join(self.tmp, "lights"))
+        self.cfg["resolve"]["object"]["minor_planets"] = True
+        del self.cfg["routes"]["minor_planet"]
+        rel, _, _ = self._file_one("(9202)")
+        self.assertEqual(rel.split(os.sep)[:2], ["lights", "9202"])
+
+    def test_plan_shows_the_mpc_folder(self):
+        write_frame(os.path.join(self.inc, "Light_0001.fit"),
+                    extra_cards={"OBJECT": "(9202)"})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            nwingest.do_plan(self.cfg, self.inc)
+        self.assertIn(os.path.join("lights", "MPC", "9202"), out.getvalue())
+
+
 class HeaderWriterTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nwtest-")
@@ -471,6 +549,96 @@ class FilterFromFilenameTests(unittest.TestCase):
         self.assertEqual(h["FILTER"], "ALP-T-5nm")
         self.assertIn("filename token", h.comments["FILTER"])
         self.assertIn("added FILTER", db.ingest[0]["detail"])
+
+
+class LateDb:
+    """A registry that refuses writes for its first `down_for` attempts, the
+    way a database does when the watcher starts ahead of it at boot."""
+
+    def __init__(self, down_for):
+        self.down_for = down_for
+        self.schema_calls = 0
+        self.register_calls = 0
+        self.rows = {}
+        self.stopped = []
+
+    def _up(self, calls):
+        return calls > self.down_for
+
+    def ensure_schema(self):
+        self.schema_calls += 1
+        return self._up(self.schema_calls)
+
+    def register(self, ext):
+        self.register_calls += 1
+        if not self._up(self.register_calls):
+            return False
+        self.rows[ext["name"]] = dict(ext)
+        return True
+
+    def deregister(self, name):
+        self.stopped.append(name)
+
+    def close(self):
+        pass
+
+
+class WatchRegistrationTests(unittest.TestCase):
+    """The watcher must end up registered whether or not the database was
+    reachable when it started."""
+
+    def watch(self, db, cycles):
+        """Run do_watch for `cycles` poll cycles; return what it logged."""
+        cfg = deepcopy(nwingest.DEFAULTS)
+        cfg["extension"] = {"register": True, "name": "ingest", "label": "Ingest"}
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= cycles:
+                raise KeyboardInterrupt
+
+        out, err = io.StringIO(), io.StringIO()
+        m = unittest.mock
+        with m.patch.object(nwingest, "make_db", return_value=db), \
+                m.patch.object(nwingest, "_need_astropy", return_value=fits), \
+                m.patch.object(nwingest, "process_dir", return_value=0), \
+                m.patch.object(nwingest.time, "sleep", fake_sleep), \
+                redirect_stdout(out), m.patch.object(sys, "stderr", err):
+            nwingest.do_watch(cfg)
+        return out.getvalue() + err.getvalue()
+
+    def test_database_up_at_start_registers_once(self):
+        db = LateDb(down_for=0)
+        text = self.watch(db, cycles=3)
+        self.assertIn("ingest", db.rows)
+        self.assertEqual(text.count("registered extension 'ingest'"), 1)
+        self.assertNotIn("not registered", text)
+        self.assertEqual(db.schema_calls, 1)
+
+    def test_database_late_at_boot_registers_when_it_arrives(self):
+        db = LateDb(down_for=2)             # startup and the first cycle fail
+        text = self.watch(db, cycles=3)
+        self.assertIn("not registered (database unavailable)", text)
+        self.assertIn("ingest", db.rows)
+        self.assertEqual(db.rows["ingest"]["version"], nwingest.__version__)
+        self.assertEqual(text.count("registered extension 'ingest'"), 1)
+        self.assertEqual(db.schema_calls, 3)     # retried until it succeeded
+
+    def test_every_cycle_rewrites_the_row(self):
+        db = LateDb(down_for=0)
+        self.watch(db, cycles=4)
+        self.assertEqual(db.register_calls, 5)   # startup plus 4 cycles
+        self.assertEqual(db.stopped, ["ingest"])
+
+    def test_registry_row_is_an_upsert_not_an_update(self):
+        sent = []
+        db = nwingest.Nwdb({})
+        db._exec = lambda sql, params=(): sent.append(sql) or True
+        self.assertTrue(db.register({"name": "ingest"}))
+        self.assertIn("INSERT INTO extensions", sent[0])
+        self.assertIn("ON DUPLICATE KEY UPDATE", sent[0])
+        self.assertFalse(hasattr(db, "heartbeat"))
 
 
 import unittest.mock  # noqa: E402  (used by BackfillTests)
