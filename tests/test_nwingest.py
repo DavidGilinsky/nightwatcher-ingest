@@ -289,6 +289,25 @@ class MinorPlanetTests(unittest.TestCase):
         self.assertEqual(len(found), 1, out)
         return os.path.relpath(found[0], self.tmp), db, st
 
+    def test_short_exposure_is_filed_not_reviewed(self):
+        # A fast mover's 25 s frame is a light; a deep sky frame that short
+        # is still a focus or test frame.
+        write_frame(os.path.join(self.inc, "Light_0001.fit"), exptime=25.0,
+                    extra_cards={"OBJECT": "(154555)"})
+        write_frame(os.path.join(self.inc, "Light_0002.fit"), exptime=25.0,
+                    extra_cards={"OBJECT": "NGC 7720"})
+        write_frame(os.path.join(self.inc, "Light_0003.fit"), exptime=0.5,
+                    extra_cards={"OBJECT": "(154555)"})
+        n, st, out = run_once(self.cfg, FakeDb(reading=READING))
+        filed = glob.glob(os.path.join(self.tmp, "lights", "**", "*.fits"),
+                          recursive=True)
+        self.assertEqual(len(filed), 1, out)
+        self.assertIn(os.path.join("lights", "MPC", "154555"), filed[0])
+        short = glob.glob(os.path.join(self.tmp, "review", "short", "*"))
+        self.assertEqual(len(short), 2, out)
+        self.assertEqual(st["filed"], 1)
+        self.assertEqual(st["review"], 2)
+
     def test_numbered_is_filed_under_mpc(self):
         rel, db, st = self._file_one("(9202)")
         parts = rel.split(os.sep)

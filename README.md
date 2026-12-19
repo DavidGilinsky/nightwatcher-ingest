@@ -113,7 +113,10 @@ The config controls everything (see the comments in
    `lights/MPC/<identifier>/<rig>/<night>/<filter>`, where the identifier is
    the MPC's own: the bare number (`433`), or the provisional designation
    with `_` for its space (`2024_AB1`). It is a light in every other respect
-   (header cards, SQM, hooks with `type: light`). Comets are not recognized.
+   (header cards, SQM, hooks with `type: light`), with 1 exception: its
+   exposure is set by its motion, so it answers to
+   `exclude_lights.min_exposure_minor_planet_s` (1 s) and not to
+   `min_exposure_s`. Comets are not recognized.
 6. **A manual filter drawer** (`resolve.filter.from_filename`, below).
 7. **Hooks** (below).
 8. **SQM stamping and the web UI tab** (below).

@@ -130,6 +130,8 @@ messier:
 exclude_lights:
   path_tokens: ["@focus", "autofocus", "closed loop slew", "/slew/", "/preview/", "failed", "platesolve"]
   min_exposure_s: 30          # shorter "Light" frames are focus/test frames -> review
+  min_exposure_minor_planet_s: 1   # the floor for a minor planet's frames instead: a fast
+                                   # mover's exposure is set by its motion and can be ~20 s
 
 # --- NightWatcher database (shared by the SQM stamp and the web UI extension) ---
 nwdb:
