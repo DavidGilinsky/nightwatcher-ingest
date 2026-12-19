@@ -44,7 +44,7 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 try:
     import yaml
@@ -160,6 +160,9 @@ DEFAULTS = {
         "path_tokens": ["@focus", "autofocus", "closed loop slew", "/slew/",
                         "/preview/", "failed", "platesolve"],
         "min_exposure_s": 30,
+        # A minor planet's exposure is set by its motion (a fast one may need
+        # 20 s), so its frames answer to this floor instead of the one above.
+        "min_exposure_minor_planet_s": 1,
     },
     "nwdb": {"host": "127.0.0.1", "port": 3306, "name": "nightwatcher",
              "user": "nightwatcher", "password_env": "NWDB_PASSWORD"},
@@ -720,7 +723,10 @@ def classify(path, v, cfg):
             if tok.lower() in low:
                 return ("review", _aux_source(low))
         exp = v["_exp_num"]
-        if exp is not None and exp < cfg["exclude_lights"]["min_exposure_s"]:
+        floor = cfg["exclude_lights"]["min_exposure_s"]
+        if v.get("_minor_planet"):
+            floor = cfg["exclude_lights"].get("min_exposure_minor_planet_s", floor)
+        if exp is not None and exp < floor:
             return ("review", "short")
         if not v["object"]:
             return ("quarantine", "no-object")
